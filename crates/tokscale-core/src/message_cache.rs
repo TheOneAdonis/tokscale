@@ -1247,6 +1247,22 @@ pub(crate) struct RolloutStamp {
 
 #[cfg(target_os = "linux")]
 impl RolloutStamp {
+    /// Two writes in a filesystem clock tick can share both mtime and ctime.
+    /// Only admit a memo after a fresh read outside the timestamp window.
+    pub(crate) fn settled(self) -> bool {
+        let Ok(seconds) = u64::try_from(self.changed.0) else {
+            return false;
+        };
+        let Some(changed) =
+            UNIX_EPOCH.checked_add(std::time::Duration::new(seconds, self.changed.1 as u32))
+        else {
+            return false;
+        };
+        changed
+            .elapsed()
+            .is_ok_and(|age| age >= std::time::Duration::from_secs(2))
+    }
+
     pub fn read(path: &Path) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
         let meta = path.metadata().ok()?;
@@ -1275,6 +1291,9 @@ fn codex_samples_match(path: &Path, cached: &SourceFingerprint) -> Option<bool> 
     let stamp = RolloutStamp::read(path)?;
     if stamp.size != cached.size || stamp.modified_ns != cached.modified_ns {
         return Some(false);
+    }
+    if !stamp.settled() {
+        return primary_fingerprint_matches(path, cached);
     }
     if let Some((previous, samples)) = verified.lock().ok()?.get(&stamp.id) {
         if *previous == stamp {
@@ -7004,7 +7023,6 @@ mod tests {
                 Some(FingerprintStatus::Unchanged)
             );
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
         fs::write(file.path(), b"bravo\n").unwrap();
         file.as_file().set_modified(modified).unwrap();
         assert_ne!(

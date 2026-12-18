@@ -32,8 +32,8 @@ Seven historical JSONL files with invalid rows caused about 226 MB of full reads
 
 Limit this follow-up to regressions introduced by the local branch. Keep upstream frontend and page-loading behavior unchanged.
 
-- [ ] Revalidate recent Linux rollouts until their ctime is safely outside the filesystem timestamp tick. Cover rapid equal-length updates for sampled and malformed files.
+- [x] Revalidate recent Linux rollouts until their ctime is safely outside the filesystem timestamp tick. Cover rapid equal-length updates for sampled and malformed files.
 - [ ] Retry a growing checkpoint once if the file advances during validation. Verify the full prefix and recompute the suffix from the original state. Preserve the conservative fallback for rewrites, truncation and partial records.
-- [ ] Bound partial reads by retained bytes, discard parser-only state, remove deleted paths and avoid copying large results under the cache lock.
+- [x] Bound partial reads by retained bytes, discard parser-only state, remove deleted paths and avoid copying large results under the cache lock.
 - [x] Repaint after background completion without clearing the screen. Simulate a lost terminal frame and compare the recovered content.
 - [ ] Run isolated Rust workspace tests, format and lint checks, frontend tests and a terminal smoke test. Watch for incorrect totals under concurrent writes, stale snapshots and unnecessary reads on settled logs.

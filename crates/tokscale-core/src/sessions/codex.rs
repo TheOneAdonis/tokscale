@@ -2492,55 +2492,113 @@ fn failed_codex_parse(
     }
 }
 
-/// Malformed JSON rows invalidate a resumable checkpoint, but a complete
-/// read still produces useful rows. Reuse that exact result in the TUI only.
-/// Any change requires parsing from zero, including a repaired final line.
 #[cfg(target_os = "linux")]
-fn reuse_partial_rollout(path: &Path, parse: impl FnOnce() -> ParsedCodexFile) -> ParsedCodexFile {
+mod partial_rollouts {
+    use super::*;
     use crate::message_cache::RolloutStamp;
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex, OnceLock};
+    use bincode::Options;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Arc, Mutex};
 
-    type PartialReads = HashMap<PathBuf, (RolloutStamp, Arc<ParsedCodexFile>)>;
-    static PARTIAL: OnceLock<Mutex<PartialReads>> = OnceLock::new();
-    let Some(stamp) = RolloutStamp::read(path) else {
-        return parse();
-    };
-    let cache = PARTIAL.get_or_init(Default::default);
-    {
-        let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((old, parsed)) = entries.get(path) {
-            if *old == stamp {
-                let parsed = Arc::clone(parsed);
-                drop(entries);
-                return (*parsed).clone();
+    // Keep only data consumed by parse_full_log_source on a failed parse.
+    // Response IDs are skipped by UnifiedMessage's general serde representation.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Summary {
+        messages: Vec<UnifiedMessage>,
+        response_ids: Vec<Option<String>>,
+        fallback: Vec<usize>,
+        coverage: CodexTurnCoverage,
+        synthetic: bool,
+    }
+
+    const BUDGET: usize = 32 * 1024 * 1024;
+    type Entries = HashMap<PathBuf, (RolloutStamp, Arc<[u8]>)>;
+    static CACHE: std::sync::LazyLock<Mutex<Entries>> = std::sync::LazyLock::new(Default::default);
+
+    fn entries() -> std::sync::MutexGuard<'static, Entries> {
+        CACHE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn retain_paths<'a>(paths: impl Iterator<Item = &'a PathBuf>) {
+        let mut cache = entries();
+        if cache.is_empty() {
+            return;
+        }
+        let active: HashSet<_> = paths.collect();
+        cache.retain(|path, _| active.contains(path));
+    }
+
+    pub(super) fn reuse(path: &Path, parse: impl FnOnce() -> ParsedCodexFile) -> ParsedCodexFile {
+        let Some(stamp) = RolloutStamp::read(path).filter(|s| s.settled()) else {
+            return parse();
+        };
+        let hit = {
+            let mut cache = entries();
+            match cache.get(path) {
+                Some((old, bytes)) if *old == stamp => Some(Arc::clone(bytes)),
+                _ => {
+                    cache.remove(path);
+                    None
+                }
             }
-            entries.remove(path);
+        };
+        let codec = bincode::DefaultOptions::new().with_limit(BUDGET as u64);
+        if let Some(bytes) = hit {
+            if let Ok(summary) = codec.deserialize::<Summary>(&bytes) {
+                let state = CodexParseState {
+                    turn_coverage: summary.coverage,
+                    has_own_synthetic_activity: summary.synthetic,
+                    ..Default::default()
+                };
+                let mut parsed = failed_codex_parse(state, stamp.size, None);
+                parsed.messages = summary.messages;
+                for (msg, id) in parsed.messages.iter_mut().zip(summary.response_ids) {
+                    msg.codex_response_id = id;
+                }
+                parsed.fallback_timestamp_indices = summary.fallback;
+                return parsed;
+            }
         }
-    }
-    let parsed = parse();
-    if !parsed.parse_succeeded
-        && parsed.reader_error.is_none()
-        && stamp.size > 0
-        && parsed.consumed_offset == stamp.size
-        && RolloutStamp::read(path) == Some(stamp)
-    {
-        // Bound both the number of files and the volume of retained usage.
-        const MAX_MESSAGES: usize = 32_768;
-        let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
-        let retained: usize = entries.values().map(|(_, p)| p.messages.len()).sum();
-        if entries.len() < 128 && retained + parsed.messages.len() <= MAX_MESSAGES {
-            entries.insert(path.to_owned(), (stamp, Arc::new(parsed.clone())));
+
+        let parsed = parse();
+        if !parsed.parse_succeeded
+            && parsed.reader_error.is_none()
+            && stamp.size > 0
+            && parsed.consumed_offset == stamp.size
+            && RolloutStamp::read(path) == Some(stamp)
+        {
+            let payload = (
+                &parsed.messages,
+                parsed
+                    .messages
+                    .iter()
+                    .map(|m| &m.codex_response_id)
+                    .collect::<Vec<_>>(),
+                &parsed.fallback_timestamp_indices,
+                &parsed.state.turn_coverage,
+                parsed.state.has_own_synthetic_activity,
+            );
+            if let Ok(bytes) = codec.serialize(&payload) {
+                let bytes: Arc<[u8]> = bytes.into();
+                let mut cache = entries();
+                let used: usize = cache.values().map(|(_, data)| data.len()).sum();
+                if cache.len() < 128 && used + bytes.len() <= BUDGET {
+                    cache.insert(path.to_owned(), (stamp, bytes));
+                }
+            }
         }
+        parsed
     }
-    parsed
 }
+
+#[cfg(target_os = "linux")]
+pub(crate) use partial_rollouts::retain_paths as retain_partial_rollouts;
 
 pub(crate) fn parse_full_rollout(path: &Path) -> ParsedCodexFile {
     let parse = || parse_codex_file_incremental(path, 0, CodexParseState::default());
     #[cfg(target_os = "linux")]
     if crate::tui_signal::is_tui_active() && !is_zst_path(path) {
-        return reuse_partial_rollout(path, parse);
+        return partial_rollouts::reuse(path, parse);
     }
     parse()
 }
@@ -3192,19 +3250,42 @@ mod tests {
         let path = file.path();
         std::fs::write(path, b"bad json\n").unwrap();
         let parse = || parse_codex_file_incremental(path, 0, CodexParseState::default());
+        assert!(!partial_rollouts::reuse(path, parse).parse_succeeded);
+        std::fs::write(path, b"{}       \n").unwrap();
+        assert!(partial_rollouts::reuse(path, parse).parse_succeeded);
+        std::fs::write(path, format!("bad json\n{CODEX_REVIEW_SUBAGENT_FIXTURE}")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2050));
         let failed_read = || ParsedCodexFile {
             reader_error: Some((std::io::ErrorKind::Interrupted, "interrupted".into())),
             ..parse()
         };
-        assert!(reuse_partial_rollout(path, failed_read)
+        assert!(partial_rollouts::reuse(path, failed_read)
             .reader_error
             .is_some());
-        assert!(reuse_partial_rollout(path, parse).reader_error.is_none());
-        assert!(!reuse_partial_rollout(path, || panic!("reread unchanged file")).parse_succeeded);
-        std::fs::write(path, b"bad json\n{}\n").unwrap();
-        assert_eq!(reuse_partial_rollout(path, parse).consumed_offset, 12);
+        let first = partial_rollouts::reuse(path, || {
+            let mut parsed = parse();
+            parsed.messages[0].codex_response_id = Some("response-id".into());
+            parsed.state.current_model = Some("x".repeat(1024 * 1024));
+            parsed
+        });
+        assert!(first.reader_error.is_none());
+        let hit = partial_rollouts::reuse(path, || panic!("reread unchanged file"));
+        assert!(!hit.parse_succeeded);
+        assert_eq!(first.messages, hit.messages);
+        assert_eq!(first.state.turn_coverage, hit.state.turn_coverage);
+        assert!(hit.state.current_model.is_none());
+        partial_rollouts::retain_paths(std::iter::empty());
+        assert!(partial_rollouts::reuse(path, failed_read)
+            .reader_error
+            .is_some());
+        let mut appended = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        std::io::Write::write_all(&mut appended, b"{}\n").unwrap();
+        assert_eq!(
+            partial_rollouts::reuse(path, parse).consumed_offset,
+            first.consumed_offset + 3
+        );
         std::fs::write(path, b"{}\n").unwrap();
-        assert!(reuse_partial_rollout(path, parse).parse_succeeded);
+        assert!(partial_rollouts::reuse(path, parse).parse_succeeded);
     }
 
     #[test]
