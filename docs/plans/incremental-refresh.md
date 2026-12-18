@@ -33,7 +33,14 @@ Seven historical JSONL files with invalid rows caused about 226 MB of full reads
 Limit this follow-up to regressions introduced by the local branch. Keep upstream frontend and page-loading behavior unchanged.
 
 - [x] Revalidate recent Linux rollouts until their ctime is safely outside the filesystem timestamp tick. Cover rapid equal-length updates for sampled and malformed files.
-- [ ] Retry a growing checkpoint once if the file advances during validation. Verify the full prefix and recompute the suffix from the original state. Preserve the conservative fallback for rewrites, truncation and partial records.
+- [x] Retry a growing checkpoint once if the file advances during validation. Verify the full prefix and recompute the suffix from the original state. Preserve the conservative fallback for rewrites, truncation and partial records.
 - [x] Bound partial reads by retained bytes, discard parser-only state, remove deleted paths and avoid copying large results under the cache lock.
 - [x] Repaint after background completion without clearing the screen. Simulate a lost terminal frame and compare the recovered content.
-- [ ] Run isolated Rust workspace tests, format and lint checks, frontend tests and a terminal smoke test. Watch for incorrect totals under concurrent writes, stale snapshots and unnecessary reads on settled logs.
+- [x] Run isolated Rust workspace tests, format and lint checks, frontend tests and a terminal smoke test. Watch for incorrect totals under concurrent writes, stale snapshots and unnecessary reads on settled logs.
+
+### Review verification
+
+- Linux only admits newly checked samples and partial reports after ctime has aged two seconds. The isolated comparison harness detected all 100 rapid equal-size rewrites on each of tmpfs and ext4, even with identical timestamps. The partial-report payload budget is 32 MiB across at most 128 files, excluding transient parsing memory.
+- An 8.4 MB synthetic rollout with a second append 5 ms after open returned the same four messages and report as a fresh scan. Process read counts without pricing files were 8.44 MB for one append and 16.87 MB for the race. A second concurrent change can still require full parsing.
+- A light-mode PTY completed cold load and automatic refresh with no erase-screen sequence. A simulated blank frame with stray text recovered fully. Full repaints increase terminal output at refresh completion.
+- All-feature Rust tests, format, strict Clippy, launcher checks, frontend tests and type checking, release script tests and version checks passed in isolated homes. Unrelated upstream frontend ESLint findings remain out of scope.

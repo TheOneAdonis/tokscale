@@ -2147,6 +2147,41 @@ fn emit_codex_scan_warnings(
     tui_signal::update_codex_scan_warnings(warnings);
 }
 
+/// A live rollout can grow while its prefix is being hashed. Retry once from
+/// the original checkpoint so the first attempt never contributes duplicate
+/// messages. A rewrite or a second race still takes the full parser path.
+fn parse_codex_append(
+    path: &Path,
+    checkpoint: &message_cache::CodexIncrementalCache,
+    observed: message_cache::SourceFingerprint,
+) -> Option<(
+    sessions::codex::ParsedCodexFile,
+    message_cache::SourceFingerprint,
+)> {
+    let parse = |fingerprint| {
+        let verified = message_cache::codex_append_fingerprint(path, checkpoint, fingerprint)?;
+        let parsed = sessions::codex::parse_codex_file_incremental(
+            path,
+            checkpoint.consumed_offset,
+            checkpoint.state.clone(),
+        );
+        Some((parsed, verified))
+    };
+    let (parsed, verified) = parse(observed)?;
+    if message_cache::codex_snapshot_matches(path, &verified) {
+        return Some((parsed, verified));
+    }
+    let message_cache::FingerprintStatus::Changed(latest) =
+        message_cache::SourceFingerprint::check_path_samples_only(path, None)?
+    else {
+        return None;
+    };
+    if latest.size <= verified.size {
+        return None;
+    }
+    parse(latest)
+}
+
 fn parse_dsh_source(
     path: &Path,
     warnings: &Mutex<Vec<(PathBuf, String)>>,
@@ -3651,16 +3686,9 @@ fn parse_all_messages_streaming<S: MessageSink>(
 
             if !sessions::utils::is_zst_path(path) {
                 if let Some(codex_incremental) = cached.codex_incremental.as_ref() {
-                    if let Some(verified) = message_cache::codex_append_fingerprint(
-                        path,
-                        codex_incremental,
-                        fingerprint,
-                    ) {
-                        let parsed = sessions::codex::parse_codex_file_incremental(
-                            path,
-                            codex_incremental.consumed_offset,
-                            codex_incremental.state.clone(),
-                        );
+                    if let Some((parsed, verified)) =
+                        parse_codex_append(path, codex_incremental, fingerprint)
+                    {
                         if parsed.parse_succeeded && !parsed.unresolved_model_events {
                             let mut raw_messages = cached.messages.clone();
                             let mut fallback_timestamp_indices =

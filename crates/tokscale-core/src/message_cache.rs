@@ -7032,6 +7032,37 @@ mod tests {
     }
 
     #[test]
+    fn codex_growth_during_validation_replays_only_the_suffix_once() {
+        use crate::sessions::codex::parse_codex_file_incremental;
+        let row = |input| {
+            serde_json::json!({
+                "type": "event_msg",
+                "payload": {"type": "token_count", "info": {
+                    "total_token_usage": {"input_tokens": input, "output_tokens": 2}
+                }}
+            })
+        };
+        let context = r#"{"type":"turn_context","payload":{"model":"gpt-5.4"}}"#;
+        let file = write_temp_file(format!("{context}\n{}\n", row(10)).as_bytes());
+        let path = file.path();
+        let first = parse_codex_file_incremental(path, 0, CodexParseState::default());
+        assert_eq!(first.messages.len(), 1);
+        let checkpoint =
+            build_codex_incremental_cache(path, first.consumed_offset, first.state).unwrap();
+        let original = SourceFingerprint::from_path(path).unwrap();
+        let mut writer = OpenOptions::new().append(true).open(path).unwrap();
+        writeln!(writer, "{}", row(20)).unwrap();
+        let observed = changed_rollout(path, &original);
+        writeln!(writer, "{}", row(30)).unwrap();
+        let (suffix, verified) = crate::parse_codex_append(path, &checkpoint, observed).unwrap();
+        assert_eq!(verified, SourceFingerprint::from_path(path).unwrap());
+        assert_eq!(suffix.consumed_offset, verified.size);
+        let complete = parse_codex_file_incremental(path, 0, CodexParseState::default());
+        assert_eq!(complete.messages.len(), 3);
+        assert_eq!(suffix.messages, complete.messages[1..]);
+    }
+
+    #[test]
     fn test_codex_prefix_matches_appended_file() {
         let file = write_temp_file(b"line-1\nline-2\n");
         let fingerprint = SourceFingerprint::from_path(file.path()).unwrap();
