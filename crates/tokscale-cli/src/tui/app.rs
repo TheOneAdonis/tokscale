@@ -422,8 +422,7 @@ pub struct App {
     pub source_cache_persisting: bool,
 
     pub needs_reload: bool,
-    /// When set, the event loop clears the terminal buffer before the next
-    /// draw so diff-based rendering repaints every cell cleanly.
+    /// Invalidate the previous frame without clearing the physical display.
     pub needs_redraw: bool,
 
     pub dialog_stack: DialogStack,
@@ -688,8 +687,7 @@ impl App {
         self.stats.invalidate();
         self.data_version = self.data_version.saturating_add(1);
         self.last_refresh = Instant::now();
-        // Keep the previous frame for Ratatui to diff. Explicit redraws and
-        // terminal recovery still invalidate it in the event loop.
+        self.needs_redraw = true;
         self.build_model_shade_map();
         self.minutely_sort_cache.borrow_mut().take();
 
@@ -810,6 +808,7 @@ impl App {
                     let preserve_status = self.usage_fetch_preserve_status;
                     self.usage_fetch_preserve_status = false;
                     self.usage_rx = None;
+                    self.needs_redraw = true;
                     self.subscription_usage = report.outputs;
                     self.usage_fetch_diagnostics = report.diagnostics;
                     if !self.subscription_usage.is_empty() {
@@ -831,6 +830,7 @@ impl App {
                     let preserve_status = self.usage_fetch_preserve_status;
                     self.usage_fetch_preserve_status = false;
                     self.usage_rx = None;
+                    self.needs_redraw = true;
                     if !preserve_status {
                         self.status_message = Some("Usage fetch failed".into());
                         self.status_message_time = Some(std::time::Instant::now());
@@ -6778,19 +6778,20 @@ mod tests {
     }
 
     #[test]
-    fn test_only_manual_refresh_requests_full_redraw() {
+    fn test_background_and_manual_refresh_request_repaint() {
         let mut app = make_app();
         assert!(!app.needs_redraw);
 
         app.update_data(UsageData::default());
-        assert!(!app.needs_redraw);
+        assert!(app.needs_redraw);
 
+        app.needs_redraw = false;
         app.handle_key_event(key(KeyCode::Char('r')));
         assert!(app.needs_redraw);
     }
 
     #[test]
-    fn test_usage_background_fetch_keeps_previous_frame() {
+    fn test_usage_background_fetch_requests_repaint() {
         let mut app = make_app();
         app.needs_redraw = false;
         let (tx, rx) = std::sync::mpsc::channel();
@@ -6799,7 +6800,7 @@ mod tests {
             .unwrap();
 
         app.on_tick();
-        assert!(!app.needs_redraw);
+        assert!(app.needs_redraw);
         assert!(app.usage_rx.is_none());
     }
 }

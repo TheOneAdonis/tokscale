@@ -27,3 +27,13 @@ Seven historical JSONL files with invalid rows caused about 226 MB of full reads
 - For a 20.22 MB rollout with five appended lines, read volume dropped from 60.71 MB to 20.26 MB. The incremental and clean reports agreed after excluding processing time. An unchanged file dropped from 20 KiB of samples per refresh to zero after validation.
 - Rust workspace tests with all features, formatting and strict Clippy passed. Frontend tests and type checking, version coherence, release scripts and launcher tests passed. ESLint reported 11 errors and 19 warnings in unchanged frontend files.
 - Run tests with an isolated home and config directory. Some upstream TUI tests persist settings. Restored the original local settings after the first run and verified byte equality.
+
+## Review fixes
+
+Limit this follow-up to regressions introduced by the local branch. Keep upstream frontend and page-loading behavior unchanged.
+
+- [ ] Revalidate recent Linux rollouts until their ctime is safely outside the filesystem timestamp tick. Cover rapid equal-length updates for sampled and malformed files.
+- [ ] Retry a growing checkpoint once if the file advances during validation. Verify the full prefix and recompute the suffix from the original state. Preserve the conservative fallback for rewrites, truncation and partial records.
+- [ ] Bound partial reads by retained bytes, discard parser-only state, remove deleted paths and avoid copying large results under the cache lock.
+- [x] Repaint after background completion without clearing the screen. Simulate a lost terminal frame and compare the recovered content.
+- [ ] Run isolated Rust workspace tests, format and lint checks, frontend tests and a terminal smoke test. Watch for incorrect totals under concurrent writes, stale snapshots and unnecessary reads on settled logs.
