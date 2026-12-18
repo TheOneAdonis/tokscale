@@ -2499,6 +2499,7 @@ mod partial_rollouts {
     use bincode::Options;
     use std::collections::{HashMap, HashSet};
     use std::sync::{Arc, Mutex};
+    use std::time::Instant;
 
     // Keep only data consumed by parse_full_log_source on a failed parse.
     // Response IDs are skipped by UnifiedMessage's general serde representation.
@@ -2512,11 +2513,16 @@ mod partial_rollouts {
     }
 
     const BUDGET: usize = 32 * 1024 * 1024;
-    type Entries = HashMap<PathBuf, (RolloutStamp, Arc<[u8]>)>;
+    type Entries = HashMap<PathBuf, (RolloutStamp, Instant, Arc<[u8]>)>;
     static CACHE: std::sync::LazyLock<Mutex<Entries>> = std::sync::LazyLock::new(Default::default);
 
     fn entries() -> std::sync::MutexGuard<'static, Entries> {
         CACHE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(super) fn contains(path: &Path) -> bool {
+        entries().contains_key(path)
     }
 
     pub(crate) fn retain_paths<'a>(paths: impl Iterator<Item = &'a PathBuf>) {
@@ -2529,13 +2535,26 @@ mod partial_rollouts {
     }
 
     pub(super) fn reuse(path: &Path, parse: impl FnOnce() -> ParsedCodexFile) -> ParsedCodexFile {
+        reuse_at(path, Instant::now(), parse)
+    }
+
+    pub(super) fn reuse_at(
+        path: &Path,
+        now: Instant,
+        parse: impl FnOnce() -> ParsedCodexFile,
+    ) -> ParsedCodexFile {
         let Some(stamp) = RolloutStamp::read(path).filter(|s| s.settled()) else {
+            // A repair can populate the durable cache on this very scan. We
+            // may never visit this partial entry again, even if its path stays.
+            entries().remove(path);
             return parse();
         };
         let hit = {
             let mut cache = entries();
             match cache.get(path) {
-                Some((old, bytes)) if *old == stamp => Some(Arc::clone(bytes)),
+                Some((old, deadline, bytes)) if *old == stamp && now < *deadline => {
+                    Some(Arc::clone(bytes))
+                }
                 _ => {
                     cache.remove(path);
                     None
@@ -2581,9 +2600,9 @@ mod partial_rollouts {
             if let Ok(bytes) = codec.serialize(&payload) {
                 let bytes: Arc<[u8]> = bytes.into();
                 let mut cache = entries();
-                let used: usize = cache.values().map(|(_, data)| data.len()).sum();
+                let used: usize = cache.values().map(|(_, _, data)| data.len()).sum();
                 if cache.len() < 128 && used + bytes.len() <= BUDGET {
-                    cache.insert(path.to_owned(), (stamp, bytes));
+                    cache.insert(path.to_owned(), (stamp, stamp.deadline(now), bytes));
                 }
             }
         }
@@ -3274,16 +3293,23 @@ mod tests {
         assert_eq!(first.messages, hit.messages);
         assert_eq!(first.state.turn_coverage, hit.state.turn_coverage);
         assert!(hit.state.current_model.is_none());
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(1801);
+        let refreshed = partial_rollouts::reuse_at(path, later, parse);
+        assert_eq!(refreshed.messages[0].codex_response_id, None);
+        assert!(partial_rollouts::contains(path));
         partial_rollouts::retain_paths(std::iter::empty());
         assert!(partial_rollouts::reuse(path, failed_read)
             .reader_error
             .is_some());
+        partial_rollouts::reuse(path, parse);
+        assert!(partial_rollouts::contains(path));
         let mut appended = std::fs::OpenOptions::new().append(true).open(path).unwrap();
         std::io::Write::write_all(&mut appended, b"{}\n").unwrap();
         assert_eq!(
             partial_rollouts::reuse(path, parse).consumed_offset,
             first.consumed_offset + 3
         );
+        assert!(!partial_rollouts::contains(path));
         std::fs::write(path, b"{}\n").unwrap();
         assert!(partial_rollouts::reuse(path, parse).parse_succeeded);
     }

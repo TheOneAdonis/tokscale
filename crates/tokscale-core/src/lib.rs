@@ -3624,7 +3624,6 @@ fn parse_all_messages_streaming<S: MessageSink>(
                 .clone(),
             message_cache::FingerprintStatus::Changed(fingerprint) => fingerprint,
         };
-        let fallback_timestamp = sessions::utils::file_modified_timestamp_ms(path);
 
         if let Some(cached) = cached {
             let reparse_from_start = |invalidate_cache: bool| {
@@ -3669,7 +3668,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                                 pricing,
                                 is_headless,
                                 &cached.fallback_timestamp_indices,
-                                fallback_timestamp,
+                                fingerprint.modified_ms(),
                             ),
                             retained_message_keys: HashSet::new(),
                             cache_entry: None,
@@ -3720,7 +3719,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                                     pricing,
                                     is_headless,
                                     &fallback_timestamp_indices,
-                                    fallback_timestamp,
+                                    cache_entry.fingerprint.modified_ms(),
                                 );
 
                                 return (

@@ -340,6 +340,10 @@ pub(crate) enum FingerprintStatus {
 }
 
 impl SourceFingerprint {
+    pub(crate) fn modified_ms(&self) -> i64 {
+        (self.modified_ns / 1_000_000) as i64
+    }
+
     pub(crate) fn from_path(path: &Path) -> Option<Self> {
         Self::from_path_with_related(path, std::iter::empty())
     }
@@ -1247,6 +1251,16 @@ pub(crate) struct RolloutStamp {
 
 #[cfg(target_os = "linux")]
 impl RolloutStamp {
+    /// A shared writable mapping can change bytes without advancing ctime.
+    /// Stagger checks by inode. Check small files every 5–10 minutes and
+    /// large ones every 1–2 hours to limit repeated reads of old transcripts.
+    /// Cache hits never extend the deadline.
+    pub(crate) fn deadline(self, now: std::time::Instant) -> std::time::Instant {
+        let interval = if self.size <= 1024 * 1024 { 300 } else { 3600 };
+        let spread = hash_bytes(&self.id.1.to_le_bytes()) % interval;
+        now + std::time::Duration::from_secs(interval + spread)
+    }
+
     /// Two writes in a filesystem clock tick can share both mtime and ctime.
     /// Only admit a memo after a fresh read outside the timestamp window.
     pub(crate) fn settled(self) -> bool {
@@ -1285,7 +1299,16 @@ impl RolloutStamp {
 /// writer restores mtime. Never hold the lock across filesystem I/O.
 #[cfg(target_os = "linux")]
 fn codex_samples_match(path: &Path, cached: &SourceFingerprint) -> Option<bool> {
-    type Samples = HashMap<(u64, u64), (RolloutStamp, Vec<FileSampleHash>)>;
+    codex_samples_match_at(path, cached, std::time::Instant::now())
+}
+
+#[cfg(target_os = "linux")]
+fn codex_samples_match_at(
+    path: &Path,
+    cached: &SourceFingerprint,
+    now: std::time::Instant,
+) -> Option<bool> {
+    type Samples = HashMap<(u64, u64), (RolloutStamp, std::time::Instant, Vec<FileSampleHash>)>;
     static VERIFIED: OnceLock<Mutex<Samples>> = OnceLock::new();
     let verified = VERIFIED.get_or_init(Default::default);
     let stamp = RolloutStamp::read(path)?;
@@ -1295,20 +1318,32 @@ fn codex_samples_match(path: &Path, cached: &SourceFingerprint) -> Option<bool> 
     if !stamp.settled() {
         return primary_fingerprint_matches(path, cached);
     }
-    if let Some((previous, samples)) = verified.lock().ok()?.get(&stamp.id) {
-        if *previous == stamp {
-            return Some(*samples == cached.sample_hashes);
+    let expired = match verified.lock().ok()?.get(&stamp.id) {
+        Some((previous, deadline, samples)) if *previous == stamp => {
+            if now < *deadline {
+                return Some(*samples == cached.sample_hashes);
+            }
+            true
         }
-    }
-    let samples = compute_sample_hashes(path, cached.size)?;
-    if RolloutStamp::read(path)? != stamp || samples != cached.sample_hashes {
+        _ => false,
+    };
+    // Revalidate the whole digest on expiry, including unsampled regions.
+    let matches = if expired {
+        hash_prefix(path, cached.size)? == cached.content_hash
+    } else {
+        compute_sample_hashes(path, cached.size)? == cached.sample_hashes
+    };
+    if !matches || RolloutStamp::read(path)? != stamp {
         return Some(false);
     }
     let mut entries = verified.lock().ok()?;
     if entries.len() >= 32768 {
         entries.clear();
     }
-    entries.insert(stamp.id, (stamp, samples));
+    entries.insert(
+        stamp.id,
+        (stamp, stamp.deadline(now), cached.sample_hashes.clone()),
+    );
     Some(true)
 }
 
@@ -7031,6 +7066,31 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn expired_codex_samples_verify_bytes_outside_the_sample_windows() {
+        use std::time::{Duration, Instant};
+        let file = write_temp_file(&vec![b'a'; 128 * 1024]);
+        let path = file.path();
+        let stale = SourceFingerprint::from_path(path).unwrap();
+        let mut writer = file.reopen().unwrap();
+        writer.seek(SeekFrom::Start(73 * 1024)).unwrap();
+        writer.write_all(b"z").unwrap();
+        let current = SourceFingerprint::from_path(path).unwrap();
+        assert_eq!(current.sample_hashes, stale.sample_hashes);
+        // Simulate the cached digest preceding a metadata-preserving write.
+        let cached = SourceFingerprint {
+            content_hash: stale.content_hash,
+            ..current.clone()
+        };
+        std::thread::sleep(Duration::from_millis(2050));
+        let start = Instant::now();
+        assert_eq!(codex_samples_match_at(path, &cached, start), Some(true));
+        let later = RolloutStamp::read(path).unwrap().deadline(start);
+        assert_eq!(codex_samples_match_at(path, &cached, later), Some(false));
+        assert_eq!(codex_samples_match_at(path, &current, later), Some(true));
+    }
+
     #[test]
     fn codex_growth_during_validation_replays_only_the_suffix_once() {
         use crate::sessions::codex::parse_codex_file_incremental;
@@ -7052,11 +7112,19 @@ mod tests {
         let original = SourceFingerprint::from_path(path).unwrap();
         let mut writer = OpenOptions::new().append(true).open(path).unwrap();
         writeln!(writer, "{}", row(20)).unwrap();
+        writer
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_750_000_000))
+            .unwrap();
         let observed = changed_rollout(path, &original);
         writeln!(writer, "{}", row(30)).unwrap();
+        writer
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_780_000_000))
+            .unwrap();
         let (suffix, verified) = crate::parse_codex_append(path, &checkpoint, observed).unwrap();
         assert_eq!(verified, SourceFingerprint::from_path(path).unwrap());
         assert_eq!(suffix.consumed_offset, verified.size);
+        assert_eq!(verified.modified_ms(), 1_780_000_000_000);
+        assert_eq!(suffix.messages[0].timestamp, verified.modified_ms());
         let complete = parse_codex_file_incremental(path, 0, CodexParseState::default());
         assert_eq!(complete.messages.len(), 3);
         assert_eq!(suffix.messages, complete.messages[1..]);

@@ -44,3 +44,19 @@ Limit this follow-up to regressions introduced by the local branch. Keep upstrea
 - An 8.4 MB synthetic rollout with a second append 5 ms after open returned the same four messages and report as a fresh scan. Process read counts without pricing files were 8.44 MB for one append and 16.87 MB for the race. A second concurrent change can still require full parsing.
 - A light-mode PTY completed cold load and automatic refresh with no erase-screen sequence. A simulated blank frame with stray text recovered fully. Full repaints increase terminal output at refresh completion.
 - All-feature Rust tests, format, strict Clippy, launcher checks, frontend tests and type checking, release script tests and version checks passed in isolated homes. Unrelated upstream frontend ESLint findings remain out of scope.
+
+## Second review and publication
+
+Fix date attribution after a concurrent append, limit stale results from shared mappings, and reclaim partial entries when a file is repaired. Publish only the tested topic branch to origin.
+
+- [x] Use the accepted fingerprint's mtime for fallback timestamps. Compare a racing first report with warm and clean reports across a date boundary.
+- [x] On Linux, expire in-memory checks on a staggered monotonic schedule. Check the full digest on expiry so writes outside sample windows are covered. Reparse expired partial reports and remove changed entries before bypassing recent files. Test expiry without waiting for wall time.
+- [x] Run isolated workspace, frontend and launcher checks. Verify the remote branch SHA and unchanged main.
+
+Periodic verification trades occasional sequential reads for bounded staleness. Keep ordinary refreshes metadata-only for stable rollouts.
+
+### Second review results
+
+A synthetic concurrent append crossing a year boundary produced the same three messages on first load, warm refresh and a clean rebuild. A shared mapping changed bytes outside the sampled windows with identical metadata. Advancing the validation clock to the deadline detected the change. Files up to 1 MiB are due after 5–10 minutes and larger files after 1–2 hours. The next scan performs the check. Normal changes to size or timestamps bypass the deadline.
+
+Isolated all-feature Rust tests, formatting, strict Clippy, frontend tests and type checking, launcher smoke tests, release scripts and version checks passed. Remote publication is limited to the topic branch.
