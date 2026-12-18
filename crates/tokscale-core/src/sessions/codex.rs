@@ -2492,6 +2492,59 @@ fn failed_codex_parse(
     }
 }
 
+/// Malformed JSON rows invalidate a resumable checkpoint, but a complete
+/// read still produces useful rows. Reuse that exact result in the TUI only.
+/// Any change requires parsing from zero, including a repaired final line.
+#[cfg(target_os = "linux")]
+fn reuse_partial_rollout(path: &Path, parse: impl FnOnce() -> ParsedCodexFile) -> ParsedCodexFile {
+    use crate::message_cache::RolloutStamp;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    type PartialReads = HashMap<PathBuf, (RolloutStamp, Arc<ParsedCodexFile>)>;
+    static PARTIAL: OnceLock<Mutex<PartialReads>> = OnceLock::new();
+    let Some(stamp) = RolloutStamp::read(path) else {
+        return parse();
+    };
+    let cache = PARTIAL.get_or_init(Default::default);
+    {
+        let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((old, parsed)) = entries.get(path) {
+            if *old == stamp {
+                let parsed = Arc::clone(parsed);
+                drop(entries);
+                return (*parsed).clone();
+            }
+            entries.remove(path);
+        }
+    }
+    let parsed = parse();
+    if !parsed.parse_succeeded
+        && parsed.reader_error.is_none()
+        && stamp.size > 0
+        && parsed.consumed_offset == stamp.size
+        && RolloutStamp::read(path) == Some(stamp)
+    {
+        // Bound both the number of files and the volume of retained usage.
+        const MAX_MESSAGES: usize = 32_768;
+        let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let retained: usize = entries.values().map(|(_, p)| p.messages.len()).sum();
+        if entries.len() < 128 && retained + parsed.messages.len() <= MAX_MESSAGES {
+            entries.insert(path.to_owned(), (stamp, Arc::new(parsed.clone())));
+        }
+    }
+    parsed
+}
+
+pub(crate) fn parse_full_rollout(path: &Path) -> ParsedCodexFile {
+    let parse = || parse_codex_file_incremental(path, 0, CodexParseState::default());
+    #[cfg(target_os = "linux")]
+    if crate::tui_signal::is_tui_active() && !is_zst_path(path) {
+        return reuse_partial_rollout(path, parse);
+    }
+    parse()
+}
+
 pub(crate) fn parse_codex_file_incremental(
     path: &Path,
     start_offset: u64,
@@ -3131,6 +3184,28 @@ mod tests {
         r#"{"timestamp":"2026-09-01T10:02:00.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"00000000-0000-7000-8000-0000000000bb","last_agent_message":"No issues found.","completed_at":1788256920,"duration_ms":119850}}"#,
         "\n"
     );
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn partial_rollout_reuses_only_complete_reads_until_the_file_changes() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path();
+        std::fs::write(path, b"bad json\n").unwrap();
+        let parse = || parse_codex_file_incremental(path, 0, CodexParseState::default());
+        let failed_read = || ParsedCodexFile {
+            reader_error: Some((std::io::ErrorKind::Interrupted, "interrupted".into())),
+            ..parse()
+        };
+        assert!(reuse_partial_rollout(path, failed_read)
+            .reader_error
+            .is_some());
+        assert!(reuse_partial_rollout(path, parse).reader_error.is_none());
+        assert!(!reuse_partial_rollout(path, || panic!("reread unchanged file")).parse_succeeded);
+        std::fs::write(path, b"bad json\n{}\n").unwrap();
+        assert_eq!(reuse_partial_rollout(path, parse).consumed_offset, 12);
+        std::fs::write(path, b"{}\n").unwrap();
+        assert!(reuse_partial_rollout(path, parse).parse_succeeded);
+    }
 
     #[test]
     fn codex_review_parent_rollout_is_not_flagged_as_missing_usage() {

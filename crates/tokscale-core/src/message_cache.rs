@@ -1236,48 +1236,60 @@ fn claude_parent_paths_for_fingerprint(
         .collect()
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RolloutStamp {
+    id: (u64, u64),
+    changed: (i64, i64),
+    pub size: u64,
+    modified_ns: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl RolloutStamp {
+    pub fn read(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = path.metadata().ok()?;
+        Some(Self {
+            id: (meta.dev(), meta.ino()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+            size: meta.len(),
+            modified_ns: meta
+                .modified()
+                .ok()?
+                .duration_since(UNIX_EPOCH)
+                .ok()?
+                .as_nanos() as u64,
+        })
+    }
+}
+
 /// A long-running TUI repeatedly visits the same historical rollouts. Remember
 /// verified samples only within this process. Linux ctime also changes when a
 /// writer restores mtime. Never hold the lock across filesystem I/O.
 #[cfg(target_os = "linux")]
 fn codex_samples_match(path: &Path, cached: &SourceFingerprint) -> Option<bool> {
-    use std::os::unix::fs::MetadataExt;
-    type FileId = (u64, u64);
-    type Stamp = (i64, i64, u64, u64);
-    type Samples = HashMap<FileId, (Stamp, Vec<FileSampleHash>)>;
+    type Samples = HashMap<(u64, u64), (RolloutStamp, Vec<FileSampleHash>)>;
     static VERIFIED: OnceLock<Mutex<Samples>> = OnceLock::new();
     let verified = VERIFIED.get_or_init(Default::default);
-    let snapshot = || {
-        let meta = path.metadata().ok()?;
-        let modified = meta
-            .modified()
-            .ok()?
-            .duration_since(UNIX_EPOCH)
-            .ok()?
-            .as_nanos() as u64;
-        Some((
-            (meta.dev(), meta.ino()),
-            (meta.ctime(), meta.ctime_nsec(), meta.len(), modified),
-        ))
-    };
-    let (id, stamp) = snapshot()?;
-    if stamp.2 != cached.size || stamp.3 != cached.modified_ns {
+    let stamp = RolloutStamp::read(path)?;
+    if stamp.size != cached.size || stamp.modified_ns != cached.modified_ns {
         return Some(false);
     }
-    if let Some((previous, samples)) = verified.lock().ok()?.get(&id) {
+    if let Some((previous, samples)) = verified.lock().ok()?.get(&stamp.id) {
         if *previous == stamp {
             return Some(*samples == cached.sample_hashes);
         }
     }
     let samples = compute_sample_hashes(path, cached.size)?;
-    if snapshot()? != (id, stamp) || samples != cached.sample_hashes {
+    if RolloutStamp::read(path)? != stamp || samples != cached.sample_hashes {
         return Some(false);
     }
     let mut entries = verified.lock().ok()?;
     if entries.len() >= 32768 {
         entries.clear();
     }
-    entries.insert(id, (stamp, samples));
+    entries.insert(stamp.id, (stamp, samples));
     Some(true)
 }
 
