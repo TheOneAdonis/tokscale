@@ -2283,6 +2283,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
             parsed.consumed_offset,
             parsed.state,
             parsed.fallback_timestamp_indices,
+            None,
         );
 
         (
@@ -2323,8 +2324,13 @@ fn parse_all_messages_streaming<S: MessageSink>(
         consumed_offset: u64,
         state: sessions::codex::CodexParseState,
         fallback_timestamp_indices: Vec<usize>,
+        verified: Option<message_cache::SourceFingerprint>,
     ) -> Option<message_cache::CachedSourceEntry> {
-        let fingerprint = message_cache::SourceFingerprint::from_codex_path(path)?;
+        let fingerprint = match verified {
+            Some(fp) if message_cache::codex_snapshot_matches(path, &fp) => fp,
+            Some(_) => return None,
+            None => message_cache::SourceFingerprint::from_codex_path(path)?,
+        };
         let codex_incremental = if sessions::utils::is_zst_path(path) {
             message_cache::CodexIncrementalCache {
                 state,
@@ -3649,9 +3655,11 @@ fn parse_all_messages_streaming<S: MessageSink>(
 
             if !sessions::utils::is_zst_path(path) {
                 if let Some(codex_incremental) = cached.codex_incremental.as_ref() {
-                    if fingerprint.size > codex_incremental.consumed_offset
-                        && message_cache::codex_prefix_matches(path, codex_incremental)
-                    {
+                    if let Some(verified) = message_cache::codex_append_fingerprint(
+                        path,
+                        codex_incremental,
+                        fingerprint,
+                    ) {
                         let parsed = sessions::codex::parse_codex_file_incremental(
                             path,
                             codex_incremental.consumed_offset,
@@ -3680,6 +3688,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                                 parsed.consumed_offset,
                                 parsed.state,
                                 fallback_timestamp_indices.clone(),
+                                Some(verified),
                             );
                             if let Some(cache_entry) = cache_entry {
                                 let messages = finalize_codex_messages(
