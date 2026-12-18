@@ -680,6 +680,10 @@ impl App {
 
     pub fn set_background_loading(&mut self, loading: bool) {
         self.background_loading = loading;
+        if self.waiting_for_first_report() {
+            // A new attempt supersedes the previous cold-load error.
+            self.data.error = None;
+        }
         // Don't set data.loading - let cached data remain visible during background refresh
     }
 
@@ -5451,10 +5455,14 @@ mod tests {
         let path = crate::paths::get_config_dir().join("settings.json");
         fs::write(
             &path,
-            r#"{"tuiSort":{"daily":["bad","ascending"]},"other":42}"#,
+            r#"{"tuiSort":{"daily":["bad","ascending"],"models":["tokens","ascending"],"unknown":["date","descending"]},"other":42}"#,
         )
         .unwrap();
         let mut app = make_app();
+        assert_eq!(
+            app.settings.tui_sort.get(&Tab::Models),
+            Some(&(SortField::Tokens, SortDirection::Ascending))
+        );
         app.switch_tab(Tab::Daily);
         assert_eq!(app.sort_field, SortField::Cost);
         app.handle_key_event(key(KeyCode::Char('d')));
@@ -5477,6 +5485,11 @@ mod tests {
         assert_eq!(
             (restored.sort_field, restored.sort_direction),
             (SortField::Tokens, SortDirection::Descending)
+        );
+        restored.switch_tab(Tab::Models);
+        assert_eq!(
+            (restored.sort_field, restored.sort_direction),
+            (SortField::Tokens, SortDirection::Ascending)
         );
         let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved["other"], 42);
