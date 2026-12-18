@@ -688,7 +688,8 @@ impl App {
         self.stats.invalidate();
         self.data_version = self.data_version.saturating_add(1);
         self.last_refresh = Instant::now();
-        self.needs_redraw = true;
+        // Keep the previous frame for Ratatui to diff. Explicit redraws and
+        // terminal recovery still invalidate it in the event loop.
         self.build_model_shade_map();
         self.minutely_sort_cache.borrow_mut().take();
 
@@ -755,6 +756,10 @@ impl App {
         self.theme.color(color)
     }
 
+    pub fn waiting_for_first_report(&self) -> bool {
+        self.background_loading && self.data_version == 0 && !self.has_visible_data()
+    }
+
     pub fn has_visible_data(&self) -> bool {
         !self.data.models.is_empty()
             || !self.data.daily.is_empty()
@@ -805,7 +810,6 @@ impl App {
                     let preserve_status = self.usage_fetch_preserve_status;
                     self.usage_fetch_preserve_status = false;
                     self.usage_rx = None;
-                    self.needs_redraw = true;
                     self.subscription_usage = report.outputs;
                     self.usage_fetch_diagnostics = report.diagnostics;
                     if !self.subscription_usage.is_empty() {
@@ -827,7 +831,6 @@ impl App {
                     let preserve_status = self.usage_fetch_preserve_status;
                     self.usage_fetch_preserve_status = false;
                     self.usage_rx = None;
-                    self.needs_redraw = true;
                     if !preserve_status {
                         self.status_message = Some("Usage fetch failed".into());
                         self.status_message_time = Some(std::time::Instant::now());
@@ -6762,20 +6765,32 @@ mod tests {
     }
 
     #[test]
-    fn test_update_data_and_manual_refresh_request_full_redraw() {
+    fn cold_load_waits_for_a_report_but_refresh_keeps_the_previous_result() {
+        let mut app = make_app();
+        app.set_background_loading(true);
+        assert!(app.waiting_for_first_report());
+        app.data.total_tokens = 1;
+        assert!(!app.waiting_for_first_report());
+        app.set_background_loading(false);
+        app.update_data(UsageData::default());
+        app.set_background_loading(true);
+        assert!(!app.waiting_for_first_report());
+    }
+
+    #[test]
+    fn test_only_manual_refresh_requests_full_redraw() {
         let mut app = make_app();
         assert!(!app.needs_redraw);
 
         app.update_data(UsageData::default());
-        assert!(app.needs_redraw);
+        assert!(!app.needs_redraw);
 
-        app.needs_redraw = false;
         app.handle_key_event(key(KeyCode::Char('r')));
         assert!(app.needs_redraw);
     }
 
     #[test]
-    fn test_usage_background_fetch_completion_requests_full_redraw() {
+    fn test_usage_background_fetch_keeps_previous_frame() {
         let mut app = make_app();
         app.needs_redraw = false;
         let (tx, rx) = std::sync::mpsc::channel();
@@ -6784,7 +6799,7 @@ mod tests {
             .unwrap();
 
         app.on_tick();
-        assert!(app.needs_redraw);
+        assert!(!app.needs_redraw);
         assert!(app.usage_rx.is_none());
     }
 }
